@@ -1,14 +1,7 @@
 """Single-chunk Claude decoration with safety guards.
 
-Per-chunk path: build prompt -> Anthropic call -> validate -> return.
-Failure paths: 3 retries, then passthrough that chunk so the pipeline
-keeps producing audio.
-
-Safety guards (per v3 spec):
-- exact-equality: `strip_tags(output) == normalize_whitespace(input)`
-- tag-overhead cap: `len(output) - len(strip_tags(output)) <= 0.5 * len(input)`
-- nonce-collision: if prev_context already contains the nonce literal,
-  treat as a hard error -> passthrough.
+A chunk that fails passes through unchanged, so the pipeline keeps producing
+audio. The guards are in _validate.
 """
 from __future__ import annotations
 
@@ -25,10 +18,8 @@ from typing import Any, Callable
 from .markdown_strip import _fold_typography, strip_tags
 
 
-# Word = run of alphanumeric chars, case-folded for tolerance against
-# stylistic capitalization (e.g. "the" vs "The" at sentence boundaries
-# the LLM may rewrap). Apostrophes inside contractions are part of the
-# token — `don't` is one word, not "don" + "t".
+# Case-folded, so capitalization changes at rewrapped sentence starts are not
+# drift; apostrophes stay inside, so `don't` is one word.
 _WORD_RE = re.compile(r"[\w']+", re.UNICODE)
 
 
@@ -37,8 +28,6 @@ def _word_tokens(text: str) -> list[str]:
 
 
 def _word_drift_summary(expected: list[str], actual: list[str]) -> str:
-    """Compact summary of how the word streams differ — enough to
-    diagnose from a stderr line without spamming the journal."""
     delta = list(difflib.ndiff(expected, actual))
     removed = [d[2:] for d in delta if d.startswith("- ")]
     added = [d[2:] for d in delta if d.startswith("+ ")]
@@ -51,12 +40,10 @@ def _word_drift_summary(expected: list[str], actual: list[str]) -> str:
     return " ".join(parts)
 
 
-# Tonal voice tags PERSIST forward in S2-Pro. The prompt restricts the
-# LLM to a closed set of openers so the validator can enforce close-
-# tag pairing without false-positiving on transient adverbial cues
-# (e.g. `[after a moment]`, `[briefly]`) that AREN'T persistent voice
-# switches. Keep this set in sync with the "Tonal voice tags" section
-# of _PROMPT_TEMPLATE.
+# Tonal voice tags persist in S2-Pro until closed. The prompt limits openers to
+# this closed set, so the validator can require a closer without flagging
+# transient cues like `[briefly]`. Keep in sync with the "Tonal voice tags"
+# section of _PROMPT_TEMPLATE.
 _TONE_OPENERS = frozenset({
     "reading aloud",
     "thoughtfully",
@@ -68,15 +55,10 @@ _TONE_OPENERS = frozenset({
     "matter-of-factly",
 })
 
-# Closer detection is substring-based so minor phrasing variants Sonnet
-# emits still count as a close. Phrases are anchored on the *return-to-
-# narration* intent so a descriptive tag like `[narrator pauses]` or
-# `[the narrator's tone shifts]` is NOT misclassified as a closer
-# (round-2 advisor M1). Each entry below is a multi-word phrase that
-# only makes sense as "voice returns to default".
-#
-# Entries MUST be lowercase — they're matched against a casefolded
-# body, so any mixed-case literal here would silently never match.
+# Substring match, so phrasing variants still count as a close. Each phrase means
+# "voice returns to default", so a descriptive tag like `[narrator pauses]` is
+# not a closer. Entries must be lowercase: they are matched against a casefolded
+# body.
 _TONE_CLOSER_SUBSTRINGS = (
     "back to narration",
     "back to the narrator",
@@ -93,8 +75,8 @@ _TAG_EXTRACT_RE = re.compile(r"\[([^\[\]\n]+)\]")
 
 
 def _classify_tag(tag_body: str) -> str:
-    """Return 'opener', 'closer', or 'transient'. Body is the tag's
-    INNER text, stripped + casefolded by caller."""
+    """Return 'opener', 'closer' or 'transient'. The caller strips and
+    casefolds the tag's inner text."""
     if any(sub in tag_body for sub in _TONE_CLOSER_SUBSTRINGS):
         return "closer"
     if tag_body in _TONE_OPENERS:
@@ -107,22 +89,19 @@ def _check_tone_pairing(
     *,
     input_ends_in_blockquote: bool,
 ) -> tuple[bool, str]:
-    """Walk tags in order; auto-close on stacked openers (S2-Pro semantics:
-    a new opener overrides the previous one). At chunk end, require any
-    open tone be closed UNLESS the input itself ends inside a blockquote
-    (legitimate chunk-split mid-quote; the next chunk will continue the
-    tonal voice and emit the closer when the quote actually ends).
+    """Walk tags in order; a new opener replaces the previous one (S2-Pro
+    semantics). At chunk end any open tone must be closed, unless the input
+    ends inside a blockquote: the next chunk continues the quote and closes it.
     """
     open_tone: str | None = None
     for m in _TAG_EXTRACT_RE.finditer(output_text):
         body = m.group(1).strip().casefold()
         if not body:
-            # `[ ]` / `[   ]` shapes — Fish s2-pro would render the
-            # brackets literally in audio. Round-2 advisor M2.
+            # Fish s2-pro would render the brackets literally in audio.
             return False, "empty tag body in output"
         kind = _classify_tag(body)
         if kind == "opener":
-            open_tone = body  # implicit close-then-open per advisor H2
+            open_tone = body  # a new opener implicitly closes the old one
         elif kind == "closer":
             if open_tone is None:
                 return False, f"stray tone-closer `[{body}]` with no opener"
@@ -133,43 +112,15 @@ def _check_tone_pairing(
     return True, ""
 
 
-# Deterministic paragraph-pause enforcement. The user wants every
-# paragraph boundary to carry a beat at minimum, regardless of whether
-# Claude's prosody pass decided to tag it. Idempotent: skips paragraphs
-# whose tail already ends with a tag that would make an extra pause
-# noisy (existing pause/beat/breath OR a tone-closer like
-# `[back to narration]` where a stacked beat would feel mechanical).
-# Also skips the FINAL non-empty paragraph (no beat needed at EOF).
-# Pause tag emitted at paragraph boundaries. tts-tool's chunker parses
-# this out, splits the text into Fish-callable segments at each
-# occurrence, and inserts a deterministic silence-MP3 of the matching
-# duration during stitch. So the AUDIO duration is decided by
-# tts-tool's parse_pause_duration map, NOT by Fish.
-#
-# Mapping (in tts-tool/chunk.py::parse_pause_duration):
-#   [short pause]         -> 0.3 s
-#   [pause]               -> 0.5 s
-#   [long pause]          -> 1.0 s
-#   [very long pause]     -> 1.5 s
-#   [N second pause]      -> N    s
-#
-# 1.0 s reads as a clear paragraph beat without stalling. Bump to
-# [very long pause] for slower / more deliberate narration.
+# tts-tool splits the text at pause tags and stitches in silence, so the pause
+# length comes from tts-tool's parse_pause_duration, not from Fish.
 _PARAGRAPH_PAUSE_TAG = "[long pause]"
 _TAG_AT_TAIL_RE = re.compile(r"\[([^\[\]\n]+)\]\s*[^\w]*$")
 
-# Tag-body substrings that mean "no extra pause needed after this".
-# These MUST be pause-rendering tags only — anything that produces
-# real silence in the audio. Tone closers (`[back to narration]`,
-# `[narrator's voice]`, etc.) are NOT in this list anymore: closers
-# are tone-state markers, not silence-producing. Empirical bug
-# 2026-05-22: paragraph ending in `[back to narration]` bled directly
-# into the next paragraph because the closer suppressed the
-# paragraph-pause insertion. Closers no longer suppress.
-#
-# These needles must not overlap any entry in `_TONE_OPENERS` — overlap
-# would silently skip pause after an opener (a worse bug). Currently
-# safe.
+# Tail tags that already produce silence, so no pause is added after them. Only
+# silence-producing tags belong here: a tone closer is not one, and skipping
+# after it runs paragraphs together. Must not overlap _TONE_OPENERS, or the pause
+# after an opener would be skipped.
 _TAIL_TAG_SKIPS_PAUSE = (
     "pause",
     "beat",
@@ -178,8 +129,7 @@ _TAIL_TAG_SKIPS_PAUSE = (
 
 
 def _paragraph_already_paused(paragraph_text: str) -> bool:
-    """True if the paragraph's tail ends with a tag whose presence
-    obviates appending another `[short pause]`."""
+    """True if the paragraph ends with a tag that already produces a pause."""
     m = _TAG_AT_TAIL_RE.search(paragraph_text)
     if not m:
         return False
@@ -188,17 +138,11 @@ def _paragraph_already_paused(paragraph_text: str) -> bool:
 
 
 def enforce_paragraph_pauses(text: str) -> str:
-    """Insert `[short pause]` between paragraphs that don't already
-    carry a tail tag making one redundant. Idempotent across multiple
-    passes.
-
-    The FINAL non-empty paragraph is intentionally skipped — a beat at
-    EOF just hangs ~250ms of silence (advisor round-1 H2). Passthrough
-    chunks (untagged Markdown) participate normally; the pause is
-    deterministic prosody regardless of source.
+    """Append the paragraph pause tag to every paragraph that lacks one,
+    except the last non-empty paragraph (a pause at EOF is dead air).
+    Idempotent. Passthrough chunks get pauses too.
     """
     paragraphs = text.split("\n\n")
-    # Index of the last non-empty paragraph — that's the one to skip.
     last_nonempty = -1
     for i, para in enumerate(paragraphs):
         if para.rstrip():
@@ -220,28 +164,22 @@ def enforce_paragraph_pauses(text: str) -> str:
 
 
 def _input_ends_in_blockquote(text: str) -> bool:
-    """True if the last non-blank line of the chunk's input is a
-    Markdown blockquote (`>` prefix). Used by `_check_tone_pairing` to
-    allow legitimate chunk-split-mid-quote without false-positive on
-    unclosed tone."""
+    """True if the last non-blank line is a Markdown blockquote (`>`), which
+    lets a chunk split mid-quote leave a tone open."""
     for line in reversed(text.split("\n")):
         if line.strip():
             return line.lstrip().startswith(">")
     return False
 
-# Cache-invalidating constants. Bump anything here when changing the
-# Anthropic SDK floor or the API-version header the client sends.
+# The model and API version feed the cache key: bump the version when the
+# Anthropic SDK floor or the API-version header changes.
 DEFAULT_MODEL = "claude-sonnet-4-6"
 ANTHROPIC_API_VERSION = "2023-06-01"  # the messages API header value
 DEFAULT_MAX_TOKENS = 8192
 
 
-# Fish Audio S2-Pro contract. Tag vocabulary, opener/closer mechanics,
-# universal output-format and word-preservation rules. Shared verbatim
-# between the text-only path and the audio-grounded path: both paths
-# emit tags S2-Pro will consume, so both need the same contract. Only
-# the *guidance for WHERE to place tags* differs (prose inference vs
-# audible delivery).
+# Fish Audio S2-Pro contract: tag vocabulary, mechanics and output rules, shared
+# by the text and audio paths. Only the guidance on where to place tags differs.
 FISH_API_REFERENCE = """\
 You are inserting prosody markers into prose for Fish Audio's S2-Pro
 text-to-speech model. S2-Pro accepts inline `[bracket]` tags written
@@ -338,10 +276,8 @@ no, no closer needed.
 """
 
 
-# Text-only path guidance. Tells the model WHERE to place tags based on
-# prose cues alone (no audio reference). Appended to FISH_API_REFERENCE
-# for the Claude path; deliberately OMITTED from the audio path so
-# Gemini grounds decisions on audible delivery, not prose inference.
+# Where to place tags from prose cues alone. Appended for the Claude path only;
+# the audio path places tags by audible delivery.
 _PROSE_INFERENCE_GUIDANCE = """\
 
 ## Prose-inference guidance (text-only path)
@@ -438,8 +374,6 @@ def prompt_template_hash() -> str:
     return hashlib.sha256(_PROMPT_TEMPLATE.encode("utf-8")).hexdigest()
 
 
-# Decoration result types -------------------------------------------------
-
 class DecorateStatus:
     DECORATED = "decorated"
     PASSTHROUGH = "passthrough"
@@ -455,8 +389,6 @@ class DecorateResult:
     def ok(self) -> bool:
         return self.status == DecorateStatus.DECORATED
 
-
-# Key resolution ----------------------------------------------------------
 
 class MissingAPIKey(RuntimeError):
     pass
@@ -480,20 +412,15 @@ def make_client(api_key: str, *, timeout: float = 120.0) -> Any:
     return anthropic.Anthropic(api_key=api_key, timeout=timeout)
 
 
-# Single-chunk decoration -------------------------------------------------
-
 def _build_user_message(chunk_text: str, prev_context: str) -> tuple[str, str]:
-    """Returns (user_message, nonce). Nonce-delimited prev-context defeats
-    any literal `<ctx-prev-...>` content in the chunk from being treated
-    as a tag boundary by the model.
+    """Returns (user_message, nonce). The random nonce delimits prev-context,
+    so literal `<ctx-prev-...>` text in the chunk cannot pose as the boundary.
     """
     nonce = secrets.token_hex(8)  # 16 hex chars
     open_tag = f"<ctx-prev-{nonce}>"
     close_tag = f"</ctx-prev-{nonce}>"
 
     if prev_context and (open_tag in chunk_text or close_tag in chunk_text):
-        # Should be astronomically rare but the spec calls this a hard
-        # error rather than silent handling.
         raise NonceCollision(
             f"nonce {nonce!r} present in chunk; bailing for safety"
         )
@@ -520,31 +447,16 @@ def _validate(
     strict_tones: bool = False,
     enforce_tag_budget: bool = True,
 ) -> tuple[bool, str]:
-    """Apply safety guards from the v3 spec. Returns (ok, reason).
+    """Safety guards. Returns (ok, reason).
 
-    The drift check compares at the WORD level, not char level. The
-    system prompt's contract is "preserve every word verbatim, insert
-    tags only" — char-level equality false-positives on every minor
-    reasonable rewrite the LLM does (smart-quote folding, markdown-
-    emphasis drop, dedup-of-doubled-title-line, space inserted between
-    run-together-sentences). Sonnet at temperature=0 still does these.
-    Comparing as a sequence of word tokens (alphanumeric runs) catches
-    actual prose drift (added/dropped/changed words) and tolerates the
-    rest.
+    Drift is compared word by word: at temperature 0 the model still folds
+    smart quotes, drops emphasis markup or splits run-together sentences,
+    which char-level equality would reject. Word tokens catch added, dropped
+    or changed words and tolerate the rest.
 
-    `strict_tones=True` adds the tone-pairing check: every opener from
-    the closed set in `_TONE_OPENERS` must be closed by chunk-end
-    (substring match against `_TONE_CLOSER_SUBSTRINGS`). Ships
-    opt-in so the failure rate can be measured before flipping default
-    (per advisor M3).
-
-    `enforce_tag_budget=False` skips the 50%-of-input tag-character cap.
-    The cap is tuned for prose-inferred (Claude) decoration where one
-    tag per paragraph is the explicit norm. The audio-grounded (Gemini)
-    path legitimately produces denser output — `[short pause]` at
-    every audible beat in a slow narrator's speech tracks reality, and
-    the addendum's "if delivery is flat, output no tags" already
-    self-limits without the char-budget guard.
+    `strict_tones=True` adds the opt-in tone-pairing check.
+    `enforce_tag_budget=False` skips the tag-overhead cap, for the audio path,
+    where a pause at every audible beat is legitimate.
     """
     if strict_tones:
         ok, reason = _check_tone_pairing(
@@ -553,11 +465,8 @@ def _validate(
         )
         if not ok:
             return False, reason
-    # strip_tags BOTH sides: bracket-content is TAGS, not prose. The
-    # deterministic pre-process emits tags like `[firmly]` around
-    # headings — those words are markup, not narrated prose. Word-drift
-    # check compares spoken-word streams, so strip tags on both sides
-    # to compare apples-to-apples.
+    # Strip tags on both sides: tags the pre-process adds (like `[firmly]` around
+    # headings) are markup, not spoken words.
     expected_words = _word_tokens(strip_tags(input_text))
     actual_words = _word_tokens(strip_tags(output_text))
     if expected_words != actual_words:
@@ -565,10 +474,8 @@ def _validate(
         return False, f"prose drift at word level: {diff}"
 
     if enforce_tag_budget:
-        # Tag-overhead budget: 50% of input chars or 200 chars, whichever is
-        # larger. The floor protects tiny inputs ("Hello world." is 12 chars
-        # but a single `[short pause]` is 13 — without the floor, every tag
-        # would trip the cap on a short chunk).
+        # 50% of input chars, floored at 200 so one tag on a tiny input passes
+        # (`[short pause]` is longer than "Hello world.").
         tag_chars = len(output_text) - len(strip_tags(output_text))
         budget = max(0.5 * len(input_text), 200)
         if tag_chars > budget:
@@ -578,9 +485,8 @@ def _validate(
 
 
 def _retriable(exc: BaseException) -> bool:
-    """Errors worth retrying with backoff. Imported lazily to keep
-    anthropic optional at import time (tests can mock the client without
-    importing the SDK)."""
+    """Errors worth retrying. anthropic is imported lazily so tests can mock
+    the client without the SDK."""
     try:
         import anthropic
     except ImportError:
@@ -616,8 +522,6 @@ of register; keep emphasis only where the meaning truly hinges.
 
 
 def _build_system_prompt(register: str = "") -> str:
-    """Compose the system prompt with an optional register constraint
-    prepended. Empty / whitespace-only register -> base prompt unchanged."""
     if not register.strip():
         return _PROMPT_TEMPLATE
     return _REGISTER_PREAMBLE.format(register=register.strip()) + _PROMPT_TEMPLATE
@@ -635,9 +539,8 @@ def decorate_chunk(
     register: str = "",
     sleep: Callable[[float], None] = time.sleep,
 ) -> DecorateResult:
-    """Decorate one chunk. On any failure path returns a passthrough
-    result containing the unmodified chunk_text so callers can keep the
-    pipeline moving (and surface the exit-code-10 signal at the CLI)."""
+    """Decorate one chunk. Every failure returns the unmodified chunk as a
+    passthrough, so the pipeline keeps going (the CLI reports exit 10)."""
     try:
         user_msg, _ = _build_user_message(chunk_text, prev_context)
     except NonceCollision as e:
@@ -669,8 +572,7 @@ def decorate_chunk(
                 reason=f"non-retriable: {exc}",
             )
 
-        # Anthropic SDK content is a list of blocks; first text block wins.
-        # If the model returned no text, treat as a retriable failure.
+        # All text blocks are joined; no text counts as a retriable failure.
         try:
             output = "".join(
                 block.text for block in resp.content if getattr(block, "type", "") == "text"
@@ -687,8 +589,7 @@ def decorate_chunk(
         if ok:
             return DecorateResult(text=output, status=DecorateStatus.DECORATED)
         last_err = RuntimeError(reason)
-        # Validation failure isn't transient — re-prompting at temperature=0
-        # would just give us the same bad output. Fall through to passthrough.
+        # At temperature 0 a validation failure repeats, so do not retry.
         break
 
     return DecorateResult(

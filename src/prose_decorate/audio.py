@@ -1,24 +1,9 @@
-"""Gemini multimodal audio decoration path.
+"""Gemini audio-grounded decoration.
 
-Mirrors decorate.py::decorate_chunk shape — same DecorateResult union,
-same retry / passthrough discipline, same _validate guards — but reads
-GEMINI_API_KEY (not ANTHROPIC_API_KEY) and routes the chunk through the
-google-genai SDK with the actual audio bytes inlined alongside the
-transcript chunk. The model is told to base every prosody decision on
-what it HEARS in the audio, not on inference from the prose alone.
-
-Why a separate module instead of a branch inside decorate.py: the
-provider construction (api_key shape, request body, response shape) is
-different enough that interleaving the two paths would smear the
-prompt-template / validation logic across both. Keeping the audio path
-parallel makes the diff easy to read and the rollback (delete this
-file + the CLI flag) one-step.
-
-Cache key partitioning: the CLI computes `sha256(audio_chunk_bytes)`
-and passes it as `audio_hash` to `cache.key_for`. That key is disjoint
-from the text-only key for the same chunk — flipping between
-text-only and audio-grounded never serves a stale entry from the
-wrong path.
+Same DecorateResult, retry, passthrough and _validate guards as
+decorate.decorate_chunk, but calls google-genai (GEMINI_API_KEY) with the audio
+bytes inlined next to the transcript chunk, so prosody follows what the model
+hears rather than the prose.
 """
 from __future__ import annotations
 
@@ -37,40 +22,24 @@ from .decorate import (
 )
 
 
-# Gemini 2.5 Pro picked over 2.5 Flash for the long-form-audio path:
-# the audio understanding gap matters more here than the latency
-# saving — we're doing per-chunk prosody calls offline anyway, not
-# interactive. Override via PROSE_DECORATE_AUDIO_MODEL when iterating.
+# Pro over Flash: audio understanding matters more than latency for offline
+# per-chunk calls. Override with PROSE_DECORATE_AUDIO_MODEL.
 AUDIO_DEFAULT_MODEL = "gemini-2.5-pro"
-# Bumped from 8192 to 16384 — the audio-grounded path produces denser
-# output than the text-only path (one `[short pause]` per audible beat
-# in slow narrators), and the explicit closing-discipline section in
-# the system prompt drove additional output bytes for self-checks.
-# Empirical: v3 runs hit truncation on multiple chunks (Gemini returned
-# 132 words for a 744-word input, "empty response") at 8192. 16384
-# gives ~2x headroom while staying well under Gemini 2.5 Pro's
-# documented max (32k).
+# Audio-grounded output is dense (a `[short pause]` per audible beat), and 8192
+# truncates long chunks. Gemini 2.5 Pro's documented max is 32k.
 DEFAULT_MAX_OUTPUT_TOKENS = 16384
 
-# Inline-data is the SDK's lightweight path: bytes go in the request
-# body, no File API upload step. Gemini's documented inline cap is
-# 20 MB per request; we apply a soft cap below that to leave headroom
-# for the system prompt + chunk text + response budget. Anything
-# bigger should chunk first via prose_decorate.audio_chunk (silence-
-# aligned with the transcript).
+# Inline data goes in the request body, with no File API upload. Gemini caps an
+# inline request at 20 MB; the margin leaves room for prompt, text and response.
+# Larger audio should be split with prose_decorate.audio_chunk first.
 INLINE_AUDIO_SOFT_CAP_BYTES = 18 * 1024 * 1024
 
-# Audio MIME types Gemini accepts. We default to audio/mp3 because the
-# input pipeline (Auphonic clone-enhance step in tts-tool / Substack
-# article audio) lands as MP3; callers can override per-chunk.
+# Input audio is usually MP3; callers can override per chunk.
 DEFAULT_AUDIO_MIME = "audio/mp3"
 
 
-# Suffix -> MIME mapping for inline audio requests. `.opus` lives here
-# because podcast-side pipelines (and Telegram voice notes) commonly
-# emit it, and Gemini rejects a `.opus` payload sent under audio/mp3.
-# Callers fall back to DEFAULT_AUDIO_MIME for unknown suffixes — that
-# gives a useful error on the Gemini side rather than a silent crash.
+# Gemini rejects a `.opus` payload sent as audio/mp3. Unknown suffixes fall back
+# to DEFAULT_AUDIO_MIME, which fails visibly on the Gemini side.
 AUDIO_MIME_BY_EXT: dict[str, str] = {
     ".mp3": "audio/mp3",
     ".m4a": "audio/mp4",
@@ -140,11 +109,8 @@ class MissingGoogleGenAI(RuntimeError):
 
 
 def read_gemini_api_key() -> str:
-    """Resolve the Gemini API key. Prefers GEMINI_API_KEY_FILE (set by
-    the nixos-config writeShellApplication wrapper that points at the
-    agenix decrypt path) over GEMINI_API_KEY (bare env var for local
-    dev / CI). Raises MissingGeminiAPIKey with a clear message when
-    neither is set."""
+    """Prefer GEMINI_API_KEY_FILE (path to the key, set by the Nix wrapper)
+    over GEMINI_API_KEY. Raises MissingGeminiAPIKey when neither is set."""
     file_var = os.environ.get("GEMINI_API_KEY_FILE", "").strip()
     if file_var:
         return Path(file_var).read_text(encoding="utf-8").strip()
@@ -158,17 +124,12 @@ def read_gemini_api_key() -> str:
 
 
 def audio_hash_for(audio_bytes: bytes) -> str:
-    """sha256 hex of the audio chunk bytes. Used as the
-    `audio_hash` partition key in `cache.key_for` so an audio run
-    never serves a text-only cache hit for the same chunk text."""
+    """sha256 hex, the `audio_hash` partition key for `cache.key_for`."""
     return hashlib.sha256(audio_bytes).hexdigest()
 
 
 def make_client(api_key: str) -> Any:
-    """Construct a google-genai client. Imported lazily so the
-    anthropic-only path doesn't require google-genai at import
-    time — unit tests mock the client object and never touch this
-    function."""
+    """Imported lazily so the text-only path does not need google-genai."""
     try:
         from google import genai  # type: ignore[import-not-found]
     except ImportError as exc:
@@ -181,16 +142,10 @@ def make_client(api_key: str) -> Any:
 
 
 def _build_audio_system_prompt(register: str = "") -> str:
-    """Audio path system prompt: Fish API reference (tag vocab +
-    mechanics + universal rules) + the audio-grounding addendum.
+    """Fish API reference plus the audio-grounding addendum.
 
-    Deliberately OMITS the text-only path's prose-inference guidance
-    (use-sparingly heuristic, map-from-headings/em-dashes/blockquotes,
-    rhetorical-emphasis pattern catalog, prose-cue example). The
-    addendum below replaces those with audio-grounded equivalents — a
-    pause goes where the narrator audibly paused, not where the prose
-    has a comma; emphasis goes where the narrator audibly stressed,
-    not on the rhetorical pivot word.
+    Leaves out the text path's prose-inference guidance: pauses and emphasis
+    follow what the narrator audibly did, not commas or rhetorical pivots.
     """
     parts: list[str] = []
     if register.strip():
@@ -201,16 +156,9 @@ def _build_audio_system_prompt(register: str = "") -> str:
 
 
 def _build_contents(chunk_text: str, audio_bytes: bytes, audio_mime: str) -> list[Any]:
-    """Build the `contents` list for client.models.generate_content.
-
-    Two parts: the audio (so the model anchors on it FIRST — Gemini's
-    documented ordering preference is media-then-text for grounded
-    extraction tasks) and the chunk text. Imported lazily.
-
-    Falls back to a plain dict structure if google-genai types aren't
-    importable, which only happens in unit tests; the mock client
-    accepts whatever we hand it and asserts on the bytes / text
-    payload, not on the SDK class identity.
+    """Contents for generate_content: the audio first (Gemini prefers media
+    before text for grounded tasks), then the chunk text. Without google-genai,
+    which happens only in unit tests, returns plain dicts of the same shape.
     """
     try:
         from google.genai import types  # type: ignore[import-not-found]
@@ -218,8 +166,6 @@ def _build_contents(chunk_text: str, audio_bytes: bytes, audio_mime: str) -> lis
         text_part = types.Part.from_text(text=f"CHUNK TO DECORATE:\n{chunk_text}")
         return [audio_part, text_part]
     except ImportError:
-        # Test-friendly fallback. Mirrors the inline-data shape so
-        # downstream assertions still find the bytes.
         return [
             {"inline_data": {"mime_type": audio_mime, "data": audio_bytes}},
             {"text": f"CHUNK TO DECORATE:\n{chunk_text}"},
@@ -227,9 +173,8 @@ def _build_contents(chunk_text: str, audio_bytes: bytes, audio_mime: str) -> lis
 
 
 def _build_config(register: str, max_output_tokens: int) -> Any:
-    """Build types.GenerateContentConfig with system_instruction +
-    deterministic temperature. Falls back to a plain SimpleNamespace
-    for unit tests."""
+    """GenerateContentConfig with the system prompt and temperature 0; a
+    SimpleNamespace without google-genai (unit tests)."""
     sysi = _build_audio_system_prompt(register)
     try:
         from google.genai import types  # type: ignore[import-not-found]
@@ -248,24 +193,8 @@ def _build_config(register: str, max_output_tokens: int) -> Any:
 
 
 def _retriable_audio(exc: BaseException) -> bool:
-    """Errors worth retrying with backoff.
-
-    Two layers of recognition:
-
-    1. Transport-level exceptions raised BEFORE the google-genai SDK
-       wraps them — `httpx.HTTPError` covers timeouts / connect resets,
-       and the stdlib `TimeoutError` / `ConnectionError` catch any
-       layer that surfaces those directly. These are always retriable
-       and work even when the google-genai SDK isn't importable (test
-       envs).
-    2. SDK-wrapped `google.genai.errors.APIError` with a 429 or 5xx
-       `code` / `status_code`. Auth / invalid-argument (4xx other
-       than 429) are terminal.
-
-    Anything not matched is treated as non-retriable (same shape as
-    `decorate.py::_retriable`).
-    """
-    # Layer 1: transport / stdlib errors that don't depend on the SDK.
+    """Transport errors and google-genai APIErrors with code 429 or 5xx;
+    everything else is terminal."""
     if isinstance(exc, (TimeoutError, ConnectionError)):
         return True
     try:
@@ -275,9 +204,6 @@ def _retriable_audio(exc: BaseException) -> bool:
     except ImportError:
         pass
 
-    # Layer 2: SDK-wrapped API errors. Importing google.genai.errors
-    # may itself fail in stripped-down test envs; in that case we've
-    # already returned False from layer 1's miss.
     try:
         from google.genai import errors as genai_errors  # type: ignore[import-not-found]
     except ImportError:
@@ -307,12 +233,10 @@ def decorate_chunk_with_audio(
     register: str = "",
     sleep: Callable[[float], None] = time.sleep,
 ) -> DecorateResult:
-    """Decorate one chunk against its matching audio segment.
+    """Decorate one chunk against its audio segment.
 
-    On ANY failure path (transport, validation, empty response) returns
-    a passthrough result containing the unmodified chunk_text so the
-    pipeline keeps producing audio — same discipline as the Claude
-    text-only path.
+    Every failure (transport, validation, empty response) returns the chunk
+    unchanged as a passthrough, so the pipeline keeps producing audio.
     """
     contents = _build_contents(chunk_text, audio_bytes, audio_mime)
     config = _build_config(register, max_output_tokens)
@@ -339,18 +263,14 @@ def decorate_chunk_with_audio(
                 reason=f"non-retriable: {exc}",
             )
 
-        # response.text on google-genai is a str (or None when all
-        # candidates were blocked / empty). Empty / None -> retriable.
+        # None when every candidate was blocked; empty counts as retriable.
         output = getattr(resp, "text", None)
         if not output or not output.strip():
             last_err = RuntimeError("empty response")
             continue
 
-        # Audio path skips the 50%-of-input tag-character cap. That cap
-        # is tuned for the text-only path's "one tag per paragraph" norm;
-        # audio-grounded decoration legitimately produces a `[short pause]`
-        # at every audible beat in a slow narrator's speech and would
-        # blow the budget on legitimate output.
+        # No tag budget: the text path's 50%-of-input cap would reject audio
+        # output, which legitimately has a `[short pause]` at every audible beat.
         ok, reason = _validate(
             chunk_text, output,
             strict_tones=strict_tones,
@@ -359,8 +279,7 @@ def decorate_chunk_with_audio(
         if ok:
             return DecorateResult(text=output, status=DecorateStatus.DECORATED)
         last_err = RuntimeError(reason)
-        # Validation failure at temperature=0 is sticky; re-prompting
-        # would just regenerate the same bad output. Fall through.
+        # At temperature 0 a validation failure repeats, so do not retry.
         break
 
     return DecorateResult(

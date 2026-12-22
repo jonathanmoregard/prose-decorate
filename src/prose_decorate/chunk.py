@@ -1,17 +1,10 @@
-"""Paragraph-boundary chunker with sentence-fallback for oversize paragraphs.
+"""Paragraph-boundary chunker with a sentence fallback for oversize paragraphs.
 
-# Keep in sync with tts-tool/src/tts_tool/chunk.py — same greedy-pack
-# semantics (never split a sentence, prefer paragraph boundaries when
-# chunk is already above the soft threshold). When this duplication
-# starts to bite, extract to a shared library. For v0.1 the cost of
-# the second copy is ~80 LOC and the cost of taking a dependency on
-# tts-tool just for chunking would be larger.
+Keep in sync with tts-tool/src/tts_tool/chunk.py: same greedy packing (never
+split a sentence; close at a paragraph boundary once above the soft threshold).
 
-Lightweight sentence splitter — regex on `[.!?](\\s|$)` boundaries with
-abbreviation guards. This is "good enough" for English prose article
-chunking; tts-tool's spaCy en_core_web_sm pipeline is more accurate but
-overkill here (sentence-split is only the fallback path for paragraphs
-that exceed the chunk budget; almost every paragraph fits whole).
+The sentence splitter is a regex with abbreviation guards. It runs only on a
+paragraph that exceeds the chunk budget.
 """
 from __future__ import annotations
 
@@ -30,9 +23,8 @@ class Chunk:
     prev_context: str  # "" for first chunk
 
 
-# Don't split on a `.` that's part of a known abbreviation or initial.
-# Conservative list; better to under-split than over-split (LLM tolerates
-# slightly long chunks; tts-tool prefers them too).
+# Abbreviations and initials that do not end a sentence. Under-splitting is the
+# safe side: slightly long chunks are fine.
 _ABBREV = (
     "Mr", "Mrs", "Ms", "Dr", "Prof", "Sr", "Jr",
     "St", "Mt", "Ft", "vs", "etc", "e.g", "i.e", "cf",
@@ -110,8 +102,6 @@ def chunk_markdown(
     for para in paragraphs:
         plen = len(para)
 
-        # Oversize paragraph: emit current buf first, then sentence-split
-        # this paragraph into chunks of its own.
         if plen > target:
             emit(prev_emitted)
             prev_emitted = "\n\n".join(chunks[-1].text.split("\n\n")) if chunks else ""
@@ -121,7 +111,6 @@ def chunk_markdown(
                 prev_emitted = sc.text
             continue
 
-        # Fit-in-current-buf?
         sep = 2 if buf else 0  # "\n\n" between paragraphs
         if buf and buf_len + sep + plen > target:
             emit(prev_emitted)
@@ -130,9 +119,8 @@ def chunk_markdown(
         buf.append(para)
         buf_len += sep + plen
 
-        # Soft close: once we're above soft threshold, end at this para
-        # boundary even if the next would fit. Keeps chunks roughly the
-        # same size and gives the LLM a clean stopping point.
+        # Soft close: above the soft threshold, end at this paragraph even if the
+        # next would fit, so chunk sizes stay even.
         if buf_len >= soft:
             emit(prev_emitted)
             prev_emitted = chunks[-1].text if chunks else ""

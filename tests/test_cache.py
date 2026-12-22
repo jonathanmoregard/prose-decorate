@@ -92,8 +92,6 @@ def test_key_register_empty_matches_unset():
 
 
 def test_key_changes_with_audio_hash():
-    """Audio runs must invalidate independently from text-only runs.
-    Same chunk + register + model but different audio bytes -> different key."""
     base = dict(
         chunk_text="hi", prev_context="",
         prompt_template_hash="h", model="m", api_version="v",

@@ -1,20 +1,8 @@
-"""Audio-aligned chunking primitives.
+"""Audio-aligned chunking for audio too large for one inline Gemini request.
 
-The Claude path chunks at paragraph boundaries with a soft target of
-~4000 chars. The audio path adds one extra constraint: each transcript
-chunk must come paired with the audio segment that contains its
-narration, so Gemini can ground tag decisions on real delivery.
-
-For audio that fits a single Gemini inline-data request (≤~18MB),
-the CLI sends the whole audio with each text chunk and we never need
-the silence-detection path. This module is the LONG-AUDIO path —
-ffmpeg silencedetect for natural boundary discovery, then text
-distribution proportional to window durations.
-
-ffmpeg is invoked via subprocess from the CLI, NOT from this module.
-Pure functions here are easy to unit-test; the orchestration glue
-that runs ffmpeg lives next to its only caller. Same separation we
-use everywhere else (parse vs run).
+ffmpeg silencedetect finds natural boundaries and the transcript is split in
+proportion to window durations, so each text chunk travels with the audio that
+narrates it. Pure functions: running ffmpeg is the caller's job.
 """
 from __future__ import annotations
 
@@ -48,10 +36,8 @@ _SILENCE_END_RE = re.compile(
 def parse_silencedetect_output(stderr_text: str) -> list[tuple[float, float]]:
     """Parse ffmpeg silencedetect stderr into `(start, end)` pairs.
 
-    silencedetect emits start/end on separate lines and may emit a
-    trailing unpaired `silence_start` if the audio ends in silence —
-    we skip that incomplete pair (a split at the very end of the file
-    isn't a useful boundary anyway).
+    Start and end come on separate lines. A trailing unpaired `silence_start`
+    (audio ending in silence) is dropped.
     """
     starts: list[float] = []
     ends: list[float] = []
@@ -63,7 +49,6 @@ def parse_silencedetect_output(stderr_text: str) -> list[tuple[float, float]]:
         m = _SILENCE_END_RE.search(line)
         if m:
             ends.append(float(m.group(1)))
-    # Pair up; drop trailing unpaired start.
     n = min(len(starts), len(ends))
     return [(starts[i], ends[i]) for i in range(n)]
 
@@ -95,18 +80,12 @@ def partition_audio_at_silences(
     total_duration: float,
     target_chunk_seconds: float,
 ) -> list[AudioWindow]:
-    """Split [0, total_duration) into contiguous windows of approximately
-    `target_chunk_seconds`, with each split point snapped to the
-    nearest silence midpoint.
+    """Split [0, total_duration) into contiguous windows of about
+    `target_chunk_seconds`, each split snapped to the nearest silence midpoint.
 
-    - Audio shorter than target -> single window.
-    - No silences at all but audio > target -> uniform split (better
-      than emitting one over-budget window — the caller still needs
-      to fit each window under the Gemini inline cap).
-
-    Each silence is consumed at most once: after we snap a boundary to
-    a silence we drop it from the candidate pool so the next boundary
-    can't pick the same silence and produce a zero-length window.
+    Without silences the split is uniform, since every window must still fit
+    the inline cap. Each silence is used at most once, so two boundaries cannot
+    snap to the same one and leave a zero-length window.
     """
     if total_duration <= target_chunk_seconds:
         return [AudioWindow(start=0.0, end=total_duration)]
@@ -119,7 +98,6 @@ def partition_audio_at_silences(
         t += target_chunk_seconds
 
     if not silences:
-        # Uniform split fallback.
         boundaries = raw_boundaries
     else:
         candidates = list(silences)
@@ -135,9 +113,7 @@ def partition_audio_at_silences(
             s, e = candidates.pop(best_idx)
             boundaries.append((s + e) / 2.0)
 
-    # Ensure strictly increasing — if two raw targets snapped to the
-    # same silence (shouldn't happen now we pop, but defensive) drop
-    # duplicates. Then keep only those strictly inside (0, duration).
+    # Defensive: drop non-increasing boundaries and any outside (0, duration).
     cleaned: list[float] = []
     for b in boundaries:
         if 0 < b < total_duration and (not cleaned or b > cleaned[-1]):
@@ -156,18 +132,12 @@ def align_text_to_audio_chunks(
     text: str,
     windows: list[AudioWindow],
 ) -> list[str]:
-    """Distribute `text` across `windows` proportionally to each
-    window's duration, splitting at word boundaries.
+    """Distribute `text`'s words across `windows` in proportion to duration.
 
-    Round-down on cumulative-word-boundaries: window i gets words
-    `[wstart_i, wstart_i+1)` where `wstart_i` is the cumulative
-    proportional word index. The last window absorbs any rounding
-    remainder so the concatenated word stream matches the input
-    exactly (the word-drift validator demands it).
-
-    Edge cases:
-    - empty text -> list of empty strings (same length as windows)
-    - single window -> the full text in one entry, unchanged
+    Each boundary is the rounded cumulative proportional word index; the last
+    window takes the remainder, so the words concatenate back to the input
+    exactly (the word-drift validator requires it). Empty text gives empty
+    strings; one window gives the text unchanged.
     """
     if not windows:
         return []
@@ -179,7 +149,7 @@ def align_text_to_audio_chunks(
 
     total_duration = sum(w.duration for w in windows)
     if total_duration <= 0:
-        # Pathological: all windows zero-length. Spread uniformly.
+        # All windows zero-length: spread uniformly.
         return _uniform_word_split(words, len(windows))
 
     boundaries: list[int] = [0]
@@ -213,6 +183,5 @@ def _uniform_word_split(words: list[str], n: int) -> list[str]:
 
 
 def audio_size_bytes(path: Path | str | os.PathLike[str]) -> int:
-    """File size in bytes — used by the CLI to decide between the
-    inline-single-shot path and the silence-chunked path."""
+    """For choosing between one inline request and silence-aligned chunks."""
     return os.path.getsize(path)
