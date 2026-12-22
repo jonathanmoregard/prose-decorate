@@ -64,7 +64,7 @@ def test_cli_partial_passthrough_exit_10(monkeypatch, tmp_path: Path):
     monkeypatch.setenv("PROSE_DECORATE_CACHE_DIR", str(tmp_path / "cache"))
 
     fake_client = MagicMock()
-    # Return tagged for first call, drift (rewrite) for second
+    # The first reply only adds a tag; the second would be drift.
     fake_client.messages.create.side_effect = [
         _fake_resp("Para one [emphasis] body."),
         _fake_resp("Different prose entirely."),
