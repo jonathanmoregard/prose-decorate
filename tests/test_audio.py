@@ -1,12 +1,4 @@
-"""Tests for the Gemini multimodal audio decoration path.
-
-Mirrors tests/test_decorate.py shape; mocks the google-genai client so
-no live API call happens in the suite. The provider differences (audio
-bytes -> inline Part, system_instruction inside config object, response
-shape) are exercised here; everything downstream (_validate, cache,
-paragraph-pause enforcement) is shared with the Claude path and stays
-covered by test_decorate.py.
-"""
+"""Tests for the Gemini audio path, with a mocked google-genai client."""
 from __future__ import annotations
 
 from pathlib import Path
@@ -25,8 +17,6 @@ from prose_decorate.audio import (
 )
 from prose_decorate.decorate import DecorateStatus
 
-
-# ---------- API key resolution ----------
 
 def test_read_gemini_api_key_from_env(monkeypatch):
     monkeypatch.setenv("GEMINI_API_KEY", "g-test")
@@ -49,8 +39,6 @@ def test_read_gemini_api_key_missing_raises(monkeypatch):
         read_gemini_api_key()
 
 
-# ---------- audio_hash_for ----------
-
 def test_audio_hash_for_is_sha256_hex():
     h = audio_hash_for(b"abc")
     assert len(h) == 64
@@ -72,8 +60,6 @@ def test_audio_hash_for_empty_bytes():
     )
 
 
-# ---------- decorate_chunk_with_audio with mocked client ----------
-
 def _fake_gemini_response(text: str):
     """Match google-genai response shape: `response.text` is a str."""
     return SimpleNamespace(text=text)
@@ -93,10 +79,8 @@ def test_decorate_with_audio_success_returns_decorated():
 
 
 def test_decorate_with_audio_passes_audio_bytes_to_client():
-    """The audio bytes the caller hands us MUST reach the SDK in the
-    contents list; if we silently dropped them we'd be doing text-only
-    inference and the whole 'grounded on actual delivery' premise would
-    be false."""
+    """If the audio bytes were dropped, this would silently be text-only
+    inference."""
     client = MagicMock()
     client.models.generate_content.return_value = _fake_gemini_response(
         "Hello [long pause] world."
@@ -106,15 +90,10 @@ def test_decorate_with_audio_passes_audio_bytes_to_client():
         client, "Hello world.", audio_bytes=audio, sleep=lambda _: None,
     )
 
-    # Inspect what we passed as `contents` to the SDK.
     call = client.models.generate_content.call_args
     contents = call.kwargs["contents"]
-    # contents is a list with at least one Part-shaped object whose
-    # raw bytes are the audio. Our wrapper builds Parts via
-    # `types.Part.from_bytes(data=audio, mime_type="audio/mp3")` for
-    # the audio part. The mock environment doesn't have google-genai
-    # imported, so we accept any structure where the audio bytes are
-    # discoverable somewhere in the contents list.
+    # Without google-genai the contents are dicts, so search the structure for
+    # the bytes rather than for an SDK Part.
     found = _contains_bytes(contents, audio)
     assert found, f"audio bytes not found in contents={contents!r}"
 
@@ -154,8 +133,6 @@ def test_decorate_with_audio_passes_temperature_zero():
     )
     call = client.models.generate_content.call_args
     config = call.kwargs["config"]
-    # config is types.GenerateContentConfig(...) — temperature should be
-    # 0 (deterministic) and system_instruction should be set.
     assert _get_attr_or_key(config, "temperature") == 0
     sysi = _get_attr_or_key(config, "system_instruction")
     assert sysi
@@ -163,10 +140,8 @@ def test_decorate_with_audio_passes_temperature_zero():
 
 
 def test_decorate_with_audio_system_prompt_mentions_audio_grounding():
-    """The audio path must tell the model: base every tag decision on
-    what you HEAR, not on inferred-from-prose intuition. If the system
-    prompt's audio-grounding clause silently disappears, the path
-    degenerates into a more-expensive text-only run."""
+    """Without the audio-grounding clause the path degenerates into a pricier
+    text-only run."""
     client = MagicMock()
     client.models.generate_content.return_value = _fake_gemini_response("Hi.")
     decorate_chunk_with_audio(
@@ -176,7 +151,6 @@ def test_decorate_with_audio_system_prompt_mentions_audio_grounding():
         client.models.generate_content.call_args.kwargs["config"],
         "system_instruction",
     )
-    # Some token from the audio-grounding addendum must be present.
     assert "audio" in sysi.lower()
     assert "heard" in sysi.lower() or "hear" in sysi.lower()
 
@@ -197,8 +171,6 @@ def test_decorate_with_audio_register_injects_preamble():
 
 
 def test_decorate_with_audio_passthrough_on_validation_fail():
-    """Same word-drift validator as the Claude path. If the model
-    rewrites prose, we passthrough."""
     client = MagicMock()
     client.models.generate_content.return_value = _fake_gemini_response(
         "Greetings, earthlings."  # rewrite
@@ -233,8 +205,6 @@ def test_decorate_with_audio_passthrough_on_empty_response():
 
 
 def test_decorate_with_audio_passthrough_on_none_text():
-    """SDK may return `response.text is None` if all candidates were
-    blocked. Treat as empty -> passthrough."""
     client = MagicMock()
     client.models.generate_content.return_value = _fake_gemini_response(None)
     out = decorate_chunk_with_audio(
@@ -244,14 +214,10 @@ def test_decorate_with_audio_passthrough_on_none_text():
     assert out.status == DecorateStatus.PASSTHROUGH
 
 
-# ---------- live SDK shape (skipped if google-genai not installed) ----------
-
 def test_build_contents_uses_real_sdk_types_when_available():
-    """When google-genai IS importable, _build_contents must build real
-    `types.Part` objects (not the dict fallback). This catches the
-    silent-fallback bug where a typo in the import path would make
-    every prod call go through the test-only dict shape — Gemini
-    would reject those at the wire."""
+    """With google-genai importable, _build_contents must build real
+    `types.Part` objects: a broken import would send the test-only dict
+    shape, which Gemini rejects."""
     pytest.importorskip("google.genai")
     from google.genai import types  # type: ignore[import-not-found]
 
@@ -274,8 +240,6 @@ def test_build_config_uses_real_sdk_types_when_available():
 
 
 def test_make_client_returns_genai_client_when_available(monkeypatch):
-    """End-to-end smoke that the import path is correct. Doesn't make
-    any API call — just constructs the client object."""
     pytest.importorskip("google.genai")
     from google import genai  # type: ignore[import-not-found]
 
@@ -285,28 +249,22 @@ def test_make_client_returns_genai_client_when_available(monkeypatch):
     assert isinstance(client, genai.Client)
 
 
-# ---------- helpers ----------
-
 def _get_attr_or_key(obj, name):
-    """Look up `name` on `obj` whether it's an attr (Pydantic model /
-    dataclass / SimpleNamespace) or a dict key. Tolerates both because
-    the SDK constructs config objects, but tests sometimes pass dict
-    shapes through MagicMock."""
+    """`name` as attribute or dict key: the SDK builds config objects, while
+    MagicMock-based tests may pass dicts."""
     if isinstance(obj, dict):
         return obj.get(name)
     return getattr(obj, name, None)
 
 
 def _contains_bytes(structure, needle: bytes) -> bool:
-    """Recursively scan a nested list / dict / object structure for
-    bytes equal to needle."""
     if isinstance(structure, (bytes, bytearray)):
         return bytes(structure) == needle
     if isinstance(structure, dict):
         return any(_contains_bytes(v, needle) for v in structure.values())
     if isinstance(structure, (list, tuple)):
         return any(_contains_bytes(v, needle) for v in structure)
-    # object: walk __dict__ + slots if any
+    # SDK objects: check the attributes that can hold the bytes.
     for attr in ("data", "inline_data", "bytes_value"):
         if hasattr(structure, attr):
             if _contains_bytes(getattr(structure, attr), needle):

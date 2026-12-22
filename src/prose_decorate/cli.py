@@ -94,19 +94,12 @@ def _audio_model() -> str:
     ).strip() or audio_mod.AUDIO_DEFAULT_MODEL
 
 
-# Used for the Gemini cache-key "api_version" slot. Audio runs have no
-# Anthropic-style date-pinned API header, so we stamp a synthetic value
-# that bumps when the audio path's behaviour changes — currently "v1".
-# Bump this string when the audio prompt or call shape changes in a
-# way that invalidates prior cache entries.
+# Fills the cache key's api_version slot. Bump it when the audio prompt or call
+# shape changes in a way that invalidates cached entries.
 _AUDIO_API_VERSION = "gemini-audio-v1"
 
 
 def _detect_audio_mime(path: Path) -> str:
-    """Resolve a file path to its Gemini MIME type via the centralized
-    map in `audio.AUDIO_MIME_BY_EXT` (includes `.opus` so podcast /
-    Telegram-voice content doesn't end up sent under `audio/mp3` and
-    rejected by Gemini)."""
     return audio_mod.AUDIO_MIME_BY_EXT.get(
         path.suffix.lower(), audio_mod.DEFAULT_AUDIO_MIME
     )
@@ -143,25 +136,12 @@ def _process_audio(
     debug_dir: Path | None,
     register: str = "",
 ) -> tuple[list[str], int, int]:
-    """Gemini multimodal path. Reads the audio once and sends it
-    inline with every chunk.
+    """Gemini path: reads the audio once and sends the whole clip inline with
+    every chunk.
 
-    For v0.1 we don't silence-split the audio per-chunk: we send the
-    whole clip with every chunk request and let the Gemini context
-    window absorb it. The soft inline cap is 18 MB (~18 minutes of
-    128 kbps MP3 — `INLINE_AUDIO_SOFT_CAP_BYTES` in audio.py); past
-    that, the silence-aligned chunker in `audio_chunk.py` lands as a
-    follow-up. The current cache key includes the WHOLE-file
-    `audio_hash`, which is correct for the single-shot path but will
-    need to become the per-segment hash when the chunker lands —
-    TODO marker at the audio_hash compute below.
-
-    Fast-fail order matters: we resolve the API key and construct the
-    SDK client BEFORE the (potentially large) `read_bytes()` so a
-    missing-key dev environment doesn't pay the IO + memory cost to
-    discover it can't run.
+    The API key and client are resolved before the potentially large
+    read_bytes(), so a missing key fails without that cost.
     """
-    # Fast-fail order: cheap-to-check preconditions first.
     try:
         api_key = audio_mod.read_gemini_api_key()
     except audio_mod.MissingGeminiAPIKey as e:
@@ -188,22 +168,15 @@ def _process_audio(
                 )
         return ([c.text for c in chunks], 0, len(chunks))
 
-    # Only now do we pay the IO + memory cost — preconditions are green.
-    # TODO(audio-chunker): when audio_chunk.py is wired in, replace
-    # this whole-file hash with a per-segment hash so the cache key
-    # partitions correctly across chunked audio runs. Today the
-    # single-shot path sends the same bytes with every chunk so the
-    # whole-file hash is correct; the silence-split path will need
-    # per-window hashes to stay collision-free.
+    # TODO(audio-chunker): once audio is split per chunk, hash each segment; the
+    # whole-file hash is right only while every chunk gets the same bytes.
     audio_bytes = audio_path.read_bytes()
     audio_hash = audio_mod.audio_hash_for(audio_bytes)
     audio_mime = _detect_audio_mime(audio_path)
 
     cdir = cache.chunks_dir(_cache_root())
-    # Reuse the text prompt-template hash so register / prompt edits to
-    # the SHARED prompt still invalidate the audio cache. The audio
-    # addendum lives in audio.py; we stamp _AUDIO_API_VERSION to bump
-    # the audio cache when the addendum itself changes.
+    # The prompt hash covers _PROMPT_TEMPLATE only, not _REGISTER_PREAMBLE;
+    # _AUDIO_API_VERSION covers the audio addendum.
     prompt_hash = decorate.prompt_template_hash()
     model = _audio_model()
 
@@ -361,17 +334,12 @@ def _process(
 def main(argv: list[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
 
-    # Validate --audio early. Pointing at a missing file is a user
-    # error, not a runtime crash — surface as EXIT_INVALID so the
-    # listen-tools pipeline can distinguish "you typo'd the path"
-    # from "the model went sideways and we passed through".
+    # A missing --audio file is a user error: EXIT_INVALID lets the caller tell a
+    # bad path from a passthrough.
     if args.audio is not None and not args.audio.is_file():
         _log(f"error: --audio FILE not found: {args.audio}")
         return EXIT_INVALID
 
-    # --no-llm and --audio are mutually exclusive; --audio implies a
-    # real LLM call so silently overriding either would surprise the
-    # user. Flag explicitly.
     if args.audio is not None and args.no_llm:
         _log("error: --audio and --no-llm are mutually exclusive")
         return EXIT_INVALID
@@ -407,16 +375,13 @@ def main(argv: list[str] | None = None) -> int:
         )
 
     output = "\n\n".join(pieces)
-    # Deterministic paragraph-pause enforcement runs on the final
-    # assembled text so it sees the FULL article's paragraph boundaries
-    # in one pass and stays idempotent across cached/passthrough chunks.
+    # Runs on the assembled text, so it sees every paragraph boundary in one pass
+    # and stays idempotent across cached and passthrough chunks.
     output = decorate.enforce_paragraph_pauses(output).rstrip() + "\n"
     _write_output(output, args.output)
 
     _log(f"done. {len(chunks)} chunks ({decorated} decorated, "
          f"{passthrough} passthrough).")
-    # Structured stats line for measuring passthrough rate over time
-    # (advisor M3). Easy to grep / aggregate later.
     pt_pct = (100 * passthrough / len(chunks)) if chunks else 0
     _log(
         f"stats: chunks={len(chunks)} decorated={decorated} "

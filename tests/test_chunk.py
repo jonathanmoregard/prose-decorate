@@ -73,7 +73,6 @@ def test_chunk_prev_context_is_last_paragraph_of_previous():
 
 
 def test_chunk_sentence_fallback_on_oversize_paragraph():
-    """A single paragraph >> target must be sentence-split."""
     sentences = [f"Sentence {i} fills space." for i in range(20)]
     paragraph = " ".join(sentences)
     out = chunk_markdown(paragraph, target=80, soft=40)

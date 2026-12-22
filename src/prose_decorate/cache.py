@@ -1,10 +1,6 @@
-"""Content-hashed disk cache for decorated chunks.
-
-Mirrors tts-tool/src/tts_tool/cache.py shape: sha256 key, atomic write,
-no eviction. Difference is the value is text not bytes, and the key
-includes the prompt-template hash + model + API version so prompt
-iteration and model swaps invalidate cleanly.
-"""
+"""Content-hashed disk cache for decorated chunks: sha256 key, atomic write, no
+eviction. The key includes prompt-template hash, model and API version, so a
+change to _PROMPT_TEMPLATE or the model invalidates entries."""
 from __future__ import annotations
 
 import hashlib
@@ -35,18 +31,10 @@ def key_for(
     register: str = "",
     audio_hash: str = "",
 ) -> str:
-    """`register` is the --register hint string; included in the key so
-    swapping register invalidates without manual --no-cache.
+    """`register` is in the key, so changing it invalidates without --no-cache.
 
-    `audio_hash` is the sha256 hex of the audio chunk bytes (or `""`
-    for text-only runs). Including it in the key partitions the cache
-    so a text-only run and an `--audio` run over the same prose write
-    to and read from disjoint entries — swapping providers
-    (Anthropic Claude vs Gemini) never serves a stale result from the
-    other path. `model` already varies between the two paths, but the
-    audio_hash partition is the AUTHORITATIVE separator: a future
-    refactor that uses the same model name across paths still wouldn't
-    collide.
+    `audio_hash` (sha256 of the audio bytes, "" for text-only) keeps text-only
+    and --audio entries for the same prose apart, whatever `model` is.
     """
     payload = "|".join([
         chunk_text,

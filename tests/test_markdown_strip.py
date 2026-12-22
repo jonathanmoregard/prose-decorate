@@ -71,14 +71,11 @@ def test_strip_footnote_def_and_ref():
 
 
 def test_strip_heading_wrapped_with_firmly_and_pause():
-    """Headings get `[firmly] ... [back to narration] [very long pause]`
-    so the narrator delivers them deliberately + takes a 1.5s beat."""
     md = "# Title\n\nBody.\n\n## Subhead\n\nMore body."
     out = strip_markdown(md)
     assert "[firmly] Title [back to narration] [very long pause]" in out
     assert "[firmly] Subhead [back to narration] [very long pause]" in out
     assert "Body." in out
-    # No stray `#` hashes left.
     assert not any(ln.lstrip().startswith("#") for ln in out.split("\n"))
 
 
@@ -98,11 +95,6 @@ def test_strip_horizontal_rule():
 
 
 def test_strip_drops_emphasis_markers_deterministically():
-    """Markdown emphasis is stripped deterministically (was: passed
-    through for LLM to decide). Reason: passthrough chunks (where the
-    drift guard rejected Claude's output) otherwise leak `**` into Fish
-    and the narrator reads 'asterisk asterisk' aloud. Blockquotes still
-    preserved as paragraph-leading `>` for LLM tone decisions."""
     md = "First **bold** word.\n\n> A quoted aside.\n\nThird *italic* word."
     out = strip_markdown(md)
     assert "**" not in out
@@ -137,9 +129,6 @@ def test_normalize_whitespace_collapses_triple_newlines():
 
 
 def test_normalize_whitespace_collapses_soft_newline_to_space():
-    """Soft (single) newlines collapse to space; double-newline paragraph
-    boundaries are preserved. This is what lets the drift guard tolerate
-    Sonnet's habit of joining soft-wrapped input."""
     assert normalize_whitespace("a   \nb   ") == "a b"
     assert normalize_whitespace("a\n\nb") == "a\n\nb"
 
@@ -160,8 +149,6 @@ def test_strip_tags_removes_fish_emotion_token():
 
 
 def test_normalize_folds_smart_quotes_to_ascii():
-    """Sonnet routinely normalizes curly typography even at temperature=0;
-    the drift guard must fold the input the same way."""
     assert normalize_whitespace("don\u2019t") == "don't"
     assert normalize_whitespace("\u201chello\u201d") == "\"hello\""
     assert normalize_whitespace("dash\u2014here") == "dash-here"
@@ -169,17 +156,12 @@ def test_normalize_folds_smart_quotes_to_ascii():
 
 
 def test_normalize_strips_markdown_emphasis_at_word_boundary():
-    """The system prompt tells the LLM to drop markdown emphasis syntax
-    after deciding whether to tag it. Normalizer must drop the same
-    markers from the input side for a fair comparison."""
     assert normalize_whitespace("**bold** word") == "bold word"
     assert normalize_whitespace("*Summary:* text") == "Summary: text"
     assert normalize_whitespace("__strong__ run") == "strong run"
 
 
 def test_normalize_strips_leading_whitespace_on_quote_lines():
-    """When the LLM emits a quoted line with a stray leading space the
-    drift guard should still match the un-spaced input."""
     inp = "Bruce says:\n\nThe Method is..."
     out = "Bruce says:\n\n The Method is..."
     assert normalize_whitespace(inp) == normalize_whitespace(out)
@@ -198,7 +180,6 @@ def test_strip_bare_url_with_trailing_period():
     md = "Visit https://example.com/page."
     out = strip_markdown(md)
     assert "https" not in out
-    # Sentence-final period preserved (URL regex doesn't consume it)
     assert out.rstrip().endswith(".")
 
 
@@ -210,9 +191,6 @@ def test_strip_preserves_inline_url_in_markdown_link():
     assert "https" not in out
     assert "example.com" not in out
     assert "the docs" in out
-    # `(a link)` placeholder should NOT appear — the markdown-link
-    # rewrite already extracted the text, so the bare-URL pass sees
-    # nothing left to substitute.
     assert "(a link)" not in out
 
 
