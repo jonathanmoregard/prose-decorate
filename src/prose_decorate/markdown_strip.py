@@ -45,7 +45,7 @@ def strip_markdown(text: str) -> str:
 
     # Before inline code, so triple-backtick content is not matched as inline.
     text = _FENCED_CODE.sub("(code block omitted)", text)
-    # Images keep their alt text; an empty alt collapses with the blank lines.
+    # Before _LINK, which would turn `![alt](u)` into `!alt`. An empty alt collapses away.
     text = _IMAGE.sub(r"\1", text)
     text = _LINK.sub(r"\1", text)
     text = _REFERENCE_LINK.sub(r"\1", text)
@@ -104,10 +104,8 @@ _SMART_FOLD = {
     "\u00a0": " ",                   # non-breaking space
 }
 
-# The system prompt tells the LLM to drop emphasis markers, so the drift guard
-# strips them on both sides. Every `*` and `_` run goes, identifiers included:
-# harmless for a comparison that looks only at words, and a narrower pattern
-# misses asymmetric emphasis like `*Summary:*`.
+# Every `*` and `_` run goes, identifiers included (`my_func` becomes `myfunc`):
+# a narrower pattern misses asymmetric emphasis like `*Summary:*`.
 _EMPHASIS_RE = re.compile(r"[*_]+")
 
 
@@ -118,9 +116,8 @@ def _fold_typography(text: str) -> str:
 
 
 def normalize_whitespace(text: str) -> str:
-    """Canonical prose for comparison: soft wraps joined, paragraph breaks
-    kept. No case change, NFC or punctuation strip, so only changed words count.
-    """
+    """Soft wraps joined, paragraph breaks kept, typography folded, `*`/`_` runs
+    removed. No case change, NFC or punctuation strip."""
     text = _fold_typography(text)
     text = _EMPHASIS_RE.sub("", text)
     text = re.sub(r"[ \t]+", " ", text)

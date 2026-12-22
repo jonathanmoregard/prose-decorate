@@ -1,9 +1,9 @@
 """Gemini audio-grounded decoration.
 
-Same DecorateResult, retry, passthrough and _validate guards as
-decorate.decorate_chunk, but calls google-genai (GEMINI_API_KEY) with the audio
-bytes inlined next to the transcript chunk, so prosody follows what the model
-hears rather than the prose.
+Same DecorateResult, retry, passthrough and _validate guards (without the tag
+budget) as decorate.decorate_chunk, but calls google-genai (GEMINI_API_KEY) with
+the audio bytes inlined next to the transcript chunk, so prosody follows what
+the model hears rather than the prose.
 """
 from __future__ import annotations
 
@@ -193,8 +193,8 @@ def _build_config(register: str, max_output_tokens: int) -> Any:
 
 
 def _retriable_audio(exc: BaseException) -> bool:
-    """Transport errors and google-genai APIErrors with code 429 or 5xx;
-    everything else is terminal."""
+    """Any httpx.HTTPError or stdlib timeout/connection error, and google-genai
+    APIErrors with code 429, 5xx or no numeric code; everything else is terminal."""
     if isinstance(exc, (TimeoutError, ConnectionError)):
         return True
     try:

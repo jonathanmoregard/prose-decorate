@@ -1,5 +1,4 @@
-"""Tests for the Gemini audio path, with a mocked google-genai client. Shared
-stages (_validate, cache, paragraph pauses) are covered by test_decorate.py."""
+"""Tests for the Gemini audio path, with a mocked google-genai client."""
 from __future__ import annotations
 
 from pathlib import Path

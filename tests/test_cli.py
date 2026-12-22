@@ -77,13 +77,12 @@ def test_cli_partial_passthrough_exit_10(monkeypatch, tmp_path: Path):
     long_para_a = "x. " * 1000
     long_para_b = "y. " * 1000
     src.write_text(f"Para one body.\n\n{long_para_b}")
-    # Two short paragraphs instead: forcing two chunks would need monkey-patching.
     src.write_text("Para one body.\n\nPara two body.")
 
     out = tmp_path / "out.txt"
     rc = cli.main(["-i", str(src), "-o", str(out)])
-    # Both paragraphs fit one chunk, so anything but a crash is acceptable here;
-    # partial passthrough is covered by the decorate unit tests.
+    # The second write fits one chunk, so partial passthrough is unreachable;
+    # this only checks for no crash and an output.
     assert rc in (cli.EXIT_OK, cli.EXIT_PARTIAL_PASSTHROUGH, cli.EXIT_FULL_PASSTHROUGH)
     assert out.exists() and out.read_text().strip()
 

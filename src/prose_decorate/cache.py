@@ -1,6 +1,6 @@
 """Content-hashed disk cache for decorated chunks: sha256 key, atomic write, no
 eviction. The key includes prompt-template hash, model and API version, so a
-prompt or model change invalidates entries."""
+change to _PROMPT_TEMPLATE or the model invalidates entries."""
 from __future__ import annotations
 
 import hashlib

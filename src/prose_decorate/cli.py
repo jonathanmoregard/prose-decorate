@@ -175,7 +175,7 @@ def _process_audio(
     audio_mime = _detect_audio_mime(audio_path)
 
     cdir = cache.chunks_dir(_cache_root())
-    # The shared text prompt hash still invalidates on prompt or register edits;
+    # The prompt hash covers _PROMPT_TEMPLATE only, not _REGISTER_PREAMBLE;
     # _AUDIO_API_VERSION covers the audio addendum.
     prompt_hash = decorate.prompt_template_hash()
     model = _audio_model()

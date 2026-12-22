@@ -450,7 +450,7 @@ def _validate(
     """Safety guards. Returns (ok, reason).
 
     Drift is compared word by word: at temperature 0 the model still folds
-    smart quotes, drops emphasis markup or splits run-together sentences,
+    smart quotes, drops `*` emphasis or splits run-together sentences,
     which char-level equality would reject. Word tokens catch added, dropped
     or changed words and tolerate the rest.
 
@@ -540,7 +540,7 @@ def decorate_chunk(
     sleep: Callable[[float], None] = time.sleep,
 ) -> DecorateResult:
     """Decorate one chunk. Every failure returns the unmodified chunk as a
-    passthrough, so the pipeline keeps going (the CLI reports exit 10)."""
+    passthrough, so the pipeline keeps going (CLI exit 10, or 20 if all pass through)."""
     try:
         user_msg, _ = _build_user_message(chunk_text, prev_context)
     except NonceCollision as e:
